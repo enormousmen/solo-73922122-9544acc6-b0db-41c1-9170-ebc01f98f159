@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}镜像构建筛选{% endblock %}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header class="topbar">
+  <a class="brand" href="{{ url_for('index') }}">构建筛选 · Build Filter</a>
+  <span class="repo" title="{{ settings.repo_url }}">样仓：{{ settings.sample_repo }}</span>
+</header>
+
+<main>
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% if messages %}
+      <ul class="flashes">
+        {% for category, message in messages %}
+          <li class="flash {{ category }}">{{ message }}</li>
+        {% endfor %}
+      </ul>
+    {% endif %}
+  {% endwith %}
+  {% block content %}{% endblock %}
+</main>
+
+<footer>
+  <p>发布分支会生成镜像；候选分支只用于比较。公共目录
+    {% for p in settings.common_paths %}<code>{{ p }}</code>{% if not loop.last %}、{% endif %}{% endfor %}
+    有改动时全部镜像重建。</p>
+</footer>
+{% block scripts %}{% endblock %}
+</body>
+</html>

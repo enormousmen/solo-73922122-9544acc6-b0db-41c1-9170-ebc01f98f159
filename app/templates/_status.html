@@ -1,0 +1,93 @@
+{% set analysis = session.analysis %}
+<section class="card" id="status">
+  <h2>合并基准与构建清单</h2>
+
+  {% if not analysis %}
+    <p class="muted">尚未拉取。点击“开始限深拉取”后才会用限深取得的历史计算基准。</p>
+  {% elif analysis.status == 'pending' %}
+    <div class="verdict pending">
+      <strong>基准未确认</strong>
+      <p>{{ analysis.reason }}</p>
+      <p class="muted">当前深度 {{ analysis.depth }} / {{ analysis.max_depth }}{% if analysis.shallow %} · 缓存为浅仓库{% endif %}。</p>
+    </div>
+  {% elif analysis.status == 'full' %}
+    <div class="verdict full">
+      <strong>建议全量构建</strong>
+      <p>{{ analysis.reason }}</p>
+      {% if analysis.bases %}
+        <p class="muted">计算得到的候选基准：{% for b in analysis.bases %}<code>{{ b[:10] }}</code>{% if not loop.last %}、{% endif %}{% endfor %}</p>
+      {% endif %}
+      {% if analysis.boundaries %}
+        <p class="muted">浅历史边界共 {{ analysis.boundaries | length }} 个。</p>
+      {% endif %}
+      <p class="muted">深度 {{ analysis.depth }} / {{ analysis.max_depth }}。原因码 <code>{{ analysis.reason_code }}</code>。</p>
+    </div>
+  {% elif analysis.status == 'ready' %}
+    <div class="verdict ready">
+      <strong>已确认唯一合并基准</strong>
+      <p><code>{{ analysis.base }}</code>
+        {% if analysis.base_commit %}<span class="muted">· {{ analysis.base_commit.subject }} · {{ analysis.base_commit.date }}</span>{% endif %}
+      </p>
+      <p class="muted">深度 {{ analysis.depth }} / {{ analysis.max_depth }}{% if analysis.shallow %} · 浅历史边界均位于基准之下，故基准可信{% endif %}。</p>
+    </div>
+  {% endif %}
+
+  {% if analysis and analysis.selection %}
+    {% set selection = analysis.selection %}
+    <h3>构建清单
+      <span class="badge sel-{{ selection.mode }}">
+        {% if selection.mode == 'full' %}全量
+        {% elif selection.mode == 'common' %}公共改动 · 全量
+        {% elif selection.mode == 'none' %}无需构建
+        {% else %}按目录筛选{% endif %}
+      </span>
+    </h3>
+    <p>{{ selection.summary }}</p>
+    {% if selection.images %}
+      <table class="list builds">
+        <thead><tr><th>镜像</th><th>源码目录</th><th>依据</th></tr></thead>
+        <tbody>
+          {% for img in selection.images %}
+            <tr>
+              <td><strong>{{ img.name }}</strong></td>
+              <td>{% for d in img.dirs %}<code>{{ d }}</code>{% if not loop.last %}<br>{% endif %}{% endfor %}</td>
+              <td class="reason">{{ img.reason }}</td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    {% else %}
+      <p class="muted">没有镜像被选中。</p>
+    {% endif %}
+
+    {% if analysis.changes %}
+      <details class="changes">
+        <summary>基准到候选提交的目录变化（{{ analysis.changes | length }} 项）</summary>
+        <table class="list">
+          <thead><tr><th>状态</th><th>路径</th><th>计入</th></tr></thead>
+          <tbody>
+            {% for c in analysis.changes %}
+              <tr>
+                <td><code>{{ c.status }}</code></td>
+                <td>
+                  {% if c.old_path %}
+                    <code>{{ c.old_path }}</code> → <code>{{ c.new_path }}</code>
+                  {% else %}
+                    <code>{{ c.new_path }}</code>
+                  {% endif %}
+                </td>
+                <td>{% for p in c.counted_paths %}<code>{{ p }}</code>{% if not loop.last %}<br>{% endif %}{% endfor %}</td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </details>
+    {% endif %}
+
+    {% if selection.unmapped_paths %}
+      <p class="note">以下变化不在任何镜像目录或公共目录中，不影响构建清单：
+        {% for p in selection.unmapped_paths %}<code>{{ p }}</code>{% if not loop.last %}、{% endif %}{% endfor %}
+      </p>
+    {% endif %}
+  {% endif %}
+</section>

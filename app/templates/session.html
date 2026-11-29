@@ -1,0 +1,136 @@
+{% extends "base.html" %}
+{% block title %}会话 {{ session.id[:8] }} · 构建筛选{% endblock %}
+{% block content %}
+
+<section class="card">
+  <div class="session-head">
+    <div>
+      <h1>{{ session.release_branch }} <span class="arrow">←</span> {{ session.candidate_branch }}</h1>
+      <p class="muted">会话 <code>{{ session.id }}</code> · 创建于 {{ session.created_at | dt }} · 深度 {{ session.depth }} / {{ session.max_depth }}</p>
+    </div>
+    <span class="badge phase {{ session.phase }}">{{ phase_labels.get(session.phase, session.phase) }}</span>
+  </div>
+
+  <div class="progress" aria-label="拉取深度">
+    {% set pct = (session.depth / session.max_depth * 100) | round(0) | int %}
+    <div class="progress-fill" style="width: {{ pct }}%"></div>
+    <span class="progress-label">已拉取深度 {{ session.depth }} / 上限 {{ session.max_depth }}（步长 {{ session.step }}）</span>
+  </div>
+
+  <div class="controls">
+    {% if session.phase in ('new', 'partial') and not session.paused %}
+      <form method="post" action="{{ url_for('fetch_step_route', session_id=session.id) }}">
+        <button type="submit" {% if session.depth >= session.max_depth %}disabled{% endif %}>
+          {% if session.depth == 0 %}开始限深拉取{% else %}再拉取一步（深度 {{ [session.depth + session.step, session.max_depth] | min }}）{% endif %}
+        </button>
+      </form>
+      <form method="post" action="{{ url_for('pause_route', session_id=session.id) }}">
+        <button type="submit" class="secondary">暂停拉取</button>
+      </form>
+    {% elif session.paused %}
+      <form method="post" action="{{ url_for('resume_route', session_id=session.id) }}">
+        <button type="submit">继续拉取</button>
+      </form>
+      <span class="hint">已暂停：可在下方推进样仓分支，继续后仍按创建时记录的提交计算。</span>
+    {% endif %}
+    <form method="post" action="{{ url_for('analyze_route', session_id=session.id) }}">
+      <button type="submit" class="secondary">分析当前状态</button>
+    </form>
+  </div>
+  {% if session.depth >= session.max_depth and session.phase in ('new', 'partial') %}
+    <p class="flash error">已达到深度上限。若仍无法确认基准，请点“分析当前状态”，会给出全量构建建议。</p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>两端提交</h2>
+  <table class="list">
+    <thead>
+      <tr><th>端</th><th>分支</th><th>记录提交（固定）</th><th>拉取深度</th><th>当前分支 tip</th><th>状态</th></tr>
+    </thead>
+    <tbody>
+      {% for side in ('release', 'candidate') %}
+        {% set ep = (session.analysis.endpoints[side] if session.analysis else None) %}
+        {% set pinned = session.pinned[side] %}
+        {% set live = session.live_tips.get(session['%s_branch' % side], '') %}
+        <tr>
+          <td>{{ '发布' if side == 'release' else '候选' }}</td>
+          <td><code>{{ session['%s_branch' % side] }}</code></td>
+          <td>
+            <code class="sha">{{ pinned }}</code>
+            {% if ep and ep.commit %}
+              <div class="subject">{{ ep.commit.subject }}</div>
+            {% elif session.fetch[side].ok is none %}
+              <div class="subject muted">尚未拉取</div>
+            {% endif %}
+          </td>
+          <td>{{ session.fetch[side].depth }}</td>
+          <td>
+            <code class="sha">{{ live[:10] if live else '—' }}</code>
+            {% if live and live != pinned %}<span class="badge drift">已推进</span>{% endif %}
+          </td>
+          <td>
+            {% if session.fetch[side].ok is true %}<span class="badge ok">已取得</span>
+            {% elif session.fetch[side].ok is false %}<span class="badge error" title="{{ session.fetch[side].error }}">失败</span>
+            {% else %}<span class="badge">待拉取</span>{% endif %}
+          </td>
+        </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% if (session.live_tips.get(session.release_branch) and session.live_tips.get(session.release_branch) != session.pinned.release) or (session.live_tips.get(session.candidate_branch) and session.live_tips.get(session.candidate_branch) != session.pinned.candidate) %}
+    <p class="note">样仓分支在记录之后已推进。本会话全程按上表“记录提交”计算；如需按新 tip 评估，请新建会话。</p>
+  {% endif %}
+</section>
+
+{% include "_status.html" %}
+
+<section class="card">
+  <h2>推进样仓分支（演示暂停语义）</h2>
+  {% if session.paused %}
+    <p class="muted">在当前暂停期间向样仓写入一个新提交。提交只改变分支 tip，不改变本会话已记录的提交。</p>
+    <form method="post" action="{{ url_for('advance_route', session_id=session.id) }}" class="grid-form">
+      <label>分支
+        <select name="branch">
+          <option value="{{ session.release_branch }}">{{ session.release_branch }}（发布）</option>
+          <option value="{{ session.candidate_branch }}">{{ session.candidate_branch }}（候选）</option>
+        </select>
+      </label>
+      <label>文件路径
+        <input name="file_path" value="services/web/pause-demo.txt" required>
+      </label>
+      <label>内容
+        <textarea name="content" rows="2">advanced while paused</textarea>
+      </label>
+      <label>提交说明
+        <input name="message" value="advance while fetch paused">
+      </label>
+      <div class="actions"><button type="submit">提交并推进分支</button></div>
+    </form>
+  {% else %}
+    <p class="muted">先暂停拉取，才能在这里推进样仓分支。</p>
+  {% endif %}
+  {% if session.branch_advances %}
+    <ul class="advances">
+      {% for a in session.branch_advances %}
+        <li><code>{{ a.branch }}</code> {{ a.old_sha[:8] }} → {{ a.new_sha[:8] }}（{{ a.path }}）<span class="muted"> · {{ a.at | dt }}</span></li>
+      {% endfor %}
+    </ul>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>操作记录</h2>
+  <ol class="events">
+    {% for e in session.events | reverse %}
+      <li><span class="muted">{{ e.at | dt }}</span> <span class="event-kind">{{ e.kind }}</span> {{ e.message }}</li>
+    {% endfor %}
+  </ol>
+</section>
+
+<section class="card danger">
+  <form method="post" action="{{ url_for('delete_route', session_id=session.id) }}" onsubmit="return confirm('删除会话及其缓存仓库？');">
+    <button type="submit" class="danger">删除会话</button>
+  </form>
+</section>
+{% endblock %}

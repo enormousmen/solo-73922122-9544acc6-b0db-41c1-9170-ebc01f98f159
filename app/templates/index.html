@@ -1,0 +1,60 @@
+{% extends "base.html" %}
+{% block title %}镜像构建筛选{% endblock %}
+{% block content %}
+<section class="card">
+  <h1>新建构建筛选</h1>
+  <p class="muted">服务先记录发布分支与候选分支的提交，再按指定深度上限浅拉取，只用限深取得的历史确认唯一合并基准。</p>
+
+  {% if branch_error %}
+    <p class="flash error">读取样仓分支失败：{{ branch_error }}</p>
+  {% endif %}
+
+  <form method="post" action="{{ url_for('create_session_route') }}" class="grid-form">
+    <label>
+      发布分支（生成镜像）
+      <select name="release_branch" required>
+        {% for b in branches %}<option value="{{ b.name }}">{{ b.name }} · {{ b.sha[:10] }}</option>{% endfor %}
+      </select>
+    </label>
+    <label>
+      候选分支
+      <select name="candidate_branch" required>
+        {% for b in branches %}<option value="{{ b.name }}" {% if b.name.startswith('feature/') %}selected{% endif %}>{{ b.name }} · {{ b.sha[:10] }}</option>{% endfor %}
+      </select>
+    </label>
+    <label>
+      浅拉取深度上限
+      <input type="number" name="max_depth" min="1" max="{{ max_depth_limit }}" value="{{ settings.default_max_depth }}" required>
+      <span class="hint">每次拉取步长 {{ settings.fetch_step }}，最多 {{ max_depth_limit }}。</span>
+    </label>
+    <div class="actions">
+      <button type="submit">记录两端提交并创建会话</button>
+    </div>
+  </form>
+</section>
+
+<section class="card">
+  <h2>会话</h2>
+  {% if sessions %}
+  <table class="list">
+    <thead>
+      <tr><th>创建时间</th><th>发布分支</th><th>候选分支</th><th>阶段</th><th>深度</th><th></th></tr>
+    </thead>
+    <tbody>
+      {% for s in sessions %}
+      <tr>
+        <td>{{ s.created_at | dt }}</td>
+        <td><code>{{ s.release_branch }}</code></td>
+        <td><code>{{ s.candidate_branch }}</code></td>
+        <td><span class="badge {{ s.phase }}">{{ phase_labels.get(s.phase, s.phase) }}</span></td>
+        <td>{{ s.depth }} / {{ s.max_depth }}{% if s.paused %} · 暂停{% endif %}</td>
+        <td><a href="{{ url_for('session_detail', session_id=s.id) }}">查看</a></td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+    <p class="muted">还没有会话。样仓已包含若干分支，例如 <code>main</code>、<code>feature/api-tweak</code>、<code>feature/web-move</code>、<code>feature/deep</code>、<code>feature/orphan</code>、<code>criss-a</code>/<code>criss-b</code>。</p>
+  {% endif %}
+</section>
+{% endblock %}

@@ -1,0 +1,20 @@
+services:
+  build-filter:
+    build: .
+    image: build-filter:local
+    ports:
+      - "8000:8000"
+    environment:
+      DATA_DIR: /data
+      SAMPLE_REPO_PATH: /data/sample-repo
+      COMMON_PATHS: "shared,deploy"
+      FETCH_STEP: "2"
+      DEFAULT_MAX_DEPTH: "20"
+      FLASK_SECRET_KEY: "local-demo-secret"
+      SEED_SAMPLE_REPO: "1"
+    volumes:
+      - build-filter-data:/data
+    restart: unless-stopped
+
+volumes:
+  build-filter-data:
