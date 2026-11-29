@@ -35,12 +35,22 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import gitops
+from . import releases
 from .config import Settings
 
 PHASE_NEW = "new"
 PHASE_PARTIAL = "partial"
 PHASE_READY = "ready"
 PHASE_FULL = "full"
+
+# Receipt states surfaced on the session page (mirrors app/releases.py).
+RECEIPT_STATE_LABELS = {
+    "complete": "齐全待发布",
+    "comparing": "目录比对中",
+    "published": "已发布",
+    "blocked": "需补建",
+    "rejected": "已拒绝",
+}
 
 PHASE_LABELS = {
     PHASE_NEW: "已记录两端提交，尚未拉取",
@@ -77,6 +87,9 @@ class Store:
         self.settings.cache_dir.mkdir(parents=True, exist_ok=True)
         self._locks_guard = threading.Lock()
         self._locks: dict[str, threading.RLock] = {}
+        # The active manifest is a single global document with its own lock,
+        # independent of per-session locks.
+        self._manifest_lock = threading.RLock()
 
     # -- locking / files ---------------------------------------------------
 
@@ -95,6 +108,10 @@ class Store:
 
     def cache_repo(self, session_id: str) -> Path:
         return self.settings.cache_dir / (session_id + ".git")
+
+    @property
+    def manifest_path(self) -> Path:
+        return self.settings.data_dir / "active-manifest.json"
 
     def list(self) -> list[dict]:
         sessions = []
@@ -123,6 +140,156 @@ class Store:
         with self.lock_for(session_id):
             self._path(session_id).unlink(missing_ok=True)
             shutil.rmtree(self.cache_repo(session_id), ignore_errors=True)
+
+    # -- active pre-release manifest ---------------------------------------
+
+    def load_active_manifest(self) -> dict | None:
+        """Read the currently effective manifest, or None before first publish."""
+        with self._manifest_lock:
+            try:
+                return json.loads(self.manifest_path.read_text())
+            except FileNotFoundError:
+                return None
+            except (OSError, json.JSONDecodeError):
+                return None
+
+    def _write_active_manifest(self, manifest: dict) -> None:
+        path = self.manifest_path
+        tmp = path.with_name(path.name + ".tmp-%d" % os.getpid())
+        tmp.write_text(json.dumps(manifest, ensure_ascii=False, indent=2))
+        os.replace(tmp, path)
+
+    def manifest_view(self) -> dict:
+        """JSON-API payload describing the active manifest and receipt counts."""
+        with self._manifest_lock:
+            active = self.load_active_manifest()
+            pending = 0
+            for session in self.list():
+                for receipt in session.get("receipts", []):
+                    if receipt["state"] == "comparing":
+                        pending += 1
+            return {
+                "active": active,
+                "pending_receipts": pending,
+                "images": self.settings.image_names(),
+                "common_paths": list(self.settings.common_paths),
+                "updated_at": utcnow(),
+            }
+
+    # -- receipt workflow ---------------------------------------------------
+
+    def submit_receipt(self, session_id: str, form: dict[str, str]) -> dict:
+        """Accept a build receipt for the session's pinned candidate commit.
+
+        Complete receipts publish atomically.  Partial receipts are parked in
+        the ``comparing`` state without touching the active manifest.
+        """
+        with self.lock_for(session_id):
+            session = self.get(session_id)
+            settings = self.settings
+            try:
+                commit, digests = releases.parse_receipt_form(
+                    form, settings.image_names()
+                )
+                with self._manifest_lock:
+                    active = self.load_active_manifest()
+                    record = releases.build_receipt(
+                        session_id=session_id,
+                        pinned_candidate=session["pinned"]["candidate"],
+                        submitted_commit=commit,
+                        submitted_digests=digests,
+                        images=settings.images,
+                        common_paths=settings.common_paths,
+                        active=active,
+                        repo_path=settings.sample_repo,
+                    )
+
+                    published_manifest = None
+                    if record["state"] == "complete":
+                        published_manifest = releases.manifest_from_receipt(
+                            record,
+                            images=settings.images,
+                            source_session_id=session_id,
+                            now=utcnow(),
+                            previous=active,
+                        )
+                        record["state"] = "published"
+                        record["detail"] = (
+                            "全套摘要齐全，候选提交 %s 与全套摘要已一起生效"
+                            % commit[:10]
+                        )
+                        self._write_active_manifest(published_manifest)
+
+                    self._append_receipt(session, record)
+                    self.save(session)
+            except releases.ReceiptError as exc:
+                raise SessionError(str(exc)) from exc
+            return {"session": session, "receipt": record, "manifest": published_manifest}
+
+    def recheck_pending_receipt(self, session_id: str, receipt_index: int) -> dict:
+        """Re-judge a parked receipt against the manifest effective *now*.
+
+        On success the carried-over manifest is swapped in atomically; on
+        failure the receipt becomes ``blocked`` with the images that need
+        rebuilding, while the active manifest stays in effect.
+        """
+        with self.lock_for(session_id):
+            session = self.get(session_id)
+            receipts = session.setdefault("receipts", [])
+            if not (0 <= receipt_index < len(receipts)):
+                raise SessionError("找不到这笔待比对回执")
+            record = receipts[receipt_index]
+            if record["state"] != "comparing":
+                raise SessionError("只有“目录比对中”的回执才能重判")
+
+            settings = self.settings
+            try:
+                with self._manifest_lock:
+                    active = self.load_active_manifest()
+                    updated = releases.recheck_receipt(
+                        record,
+                        active=active,
+                        images=settings.images,
+                        common_paths=settings.common_paths,
+                        repo_path=settings.sample_repo,
+                    )
+
+                    published_manifest = None
+                    if updated["state"] == "published":
+                        published_manifest = releases.manifest_from_receipt(
+                            updated,
+                            images=settings.images,
+                            source_session_id=session_id,
+                            now=utcnow(),
+                            previous=active,
+                        )
+                        self._write_active_manifest(published_manifest)
+
+                    receipts[receipt_index] = updated
+                    self._event(
+                        session,
+                        "receipt",
+                        "回执重判：%s" % updated["detail"],
+                        state=updated["state"],
+                        rebuild=[item["name"] for item in updated["rebuild"]],
+                    )
+                    self.save(session)
+            except (releases.ReceiptError, gitops.GitError) as exc:
+                raise SessionError("目录树比对失败：%s" % exc) from exc
+            return {"session": session, "receipt": updated, "manifest": published_manifest}
+
+    def _append_receipt(self, session: dict, record: dict) -> None:
+        record = dict(record)
+        record["at"] = utcnow()
+        session.setdefault("receipts", []).append(record)
+        session["receipts"] = session["receipts"][-50:]
+        self._event(
+            session,
+            "receipt",
+            "收到回执：%s" % record["detail"],
+            state=record["state"],
+            commit=record["commit"],
+        )
 
     # -- helpers -----------------------------------------------------------
 
@@ -209,6 +376,7 @@ class Store:
             },
             "branch_advances": [],
             "analysis": None,
+            "receipts": [],
             "events": [],
         }
         self._event(

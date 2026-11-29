@@ -171,3 +171,17 @@ details.changes summary { cursor: pointer; color: var(--accent); font-size: 14px
 .events li { margin-bottom: 5px; }
 .event-kind { display: inline-block; min-width: 74px; font-family: ui-monospace, monospace; font-size: 11.5px; color: var(--muted); }
 .advances { padding-left: 18px; font-size: 13px; }
+
+/* pre-release manifest and receipts */
+.active-manifest { background: #f8fafc; border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; margin-bottom: 18px; }
+code.digest { font-size: 12px; }
+.receipt-form { margin-top: 10px; }
+.receipt-form label input { width: 100%; font-size: 13px; }
+button.small { padding: 5px 10px; font-size: 12.5px; white-space: nowrap; }
+.badge.receipt-complete { background: #e8e3fb; color: #5b3db8; }
+.badge.receipt-comparing { background: #fff2d8; color: var(--warn); }
+.badge.receipt-published { background: #dcf3e6; color: var(--ok); }
+.badge.receipt-blocked, .badge.receipt-rejected { background: #fde3e0; color: var(--bad); }
+.flash-inline { padding: 2px 7px; border-radius: 6px; font-size: 12px; }
+.flash-inline.error { background: #fde3e0; color: var(--bad); }
+table.receipts td { font-size: 13px; }

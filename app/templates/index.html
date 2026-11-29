@@ -34,6 +34,30 @@
 </section>
 
 <section class="card">
+  <h2>当前生效预发清单
+    {% if active_manifest %}
+      <span class="badge sel-common">版本 #{{ active_manifest.serial }}</span>
+    {% else %}
+      <span class="badge">尚未发布</span>
+    {% endif %}
+  </h2>
+  {% if active_manifest %}
+    <p class="muted">候选提交 <code class="sha">{{ active_manifest.commit }}</code> · 生效于 {{ active_manifest.published_at | dt }}</p>
+    <table class="list">
+      <thead><tr><th>镜像</th><th>sha256 摘要</th></tr></thead>
+      <tbody>
+        {% for name, digest in active_manifest.digests.items() %}
+          <tr><td><strong>{{ name }}</strong></td><td><code class="digest">{{ digest }}</code></td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    <p class="muted">JSON 接口：<a href="{{ url_for('api_manifest') }}"><code>/api/manifest</code></a></p>
+  {% else %}
+    <p class="note">尚无生效清单；在任一会话页提交填齐全部摘要的首发回执后生效。</p>
+  {% endif %}
+</section>
+
+<section class="card">
   <h2>会话</h2>
   {% if sessions %}
   <table class="list">

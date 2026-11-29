@@ -2,6 +2,8 @@
 
 ## 1. 实现概要
 
+### 1.1 构建筛选（原有）
+
 | 关注点 | 做法 |
 | --- | --- |
 | 两端提交 | 创建会话时 `git ls-remote --heads` 解析并保存发布/候选 SHA |
@@ -14,7 +16,25 @@
 | 全量建议 | 基准缺失、不唯一、浅历史无法确认、记录提交不可得、diff 失败 |
 | 展示 | 两端记录提交 + 当前 tip、确认的基准、目录变化、构建清单与依据 |
 
-关键文件：`app/store.py`（状态机与可信规则）、`app/gitops.py`（git 与 diff）、`app/sampledata.py`（样仓）。
+### 1.2 预发镜像清单与构建回执（本次新增）
+
+| 关注点 | 做法 |
+| --- | --- |
+| 只收固定候选回执 | 回执提交号必须等于会话 `pinned.candidate`，否则 `ReceiptError` 拒绝 |
+| 摘要格式 | 提交号 40 位 hex；摘要 64 位 hex，可带 `sha256:` 前缀，统一存裸 hex |
+| 首发须填齐 | 无生效清单时缺任一摘要 → `rejected`，不写生效文件 |
+| 缺件挂起 | 有生效清单且缺摘要 → `comparing`，仅记录在会话内，不动生效清单；齐全回执可先行发布 |
+| 目录树比对 | `git ls-tree -r -z` 取两提交的条目，按 `路径→(mode,blob hash)` 比较；增删/内容/模式任一不同即改动 |
+| 沿用判定 | 缺件镜像的**全部源码目录 + 全部公共目录**在生效提交与候选提交间逐项相等才沿用其当前摘要 |
+| 重判时点 | 重判时重新读取**届时生效**版本；通过则补全并发布，不通过置 `blocked` 并按镜像列出变化目录，生效清单保留 |
+| 原子生效 | 候选提交号 + 全套摘要装配为 manifest，临时文件 `os.replace` 落盘 `active-manifest.json`，版本号递增 |
+| 并发 | 全局 `_manifest_lock` 守护清单读改写；会话锁守护各自回执；单 worker 多线程共享 |
+| 持久化 | 清单独立 JSON，会话回执随会话 JSON 落盘；同卷重启后网页与 `/api/manifest`、`/api/sessions/<id>` 可读 |
+| 页面 | 会话页新增回执卡片（生效版本、提交表单、回执历史与重判按钮）；首页显示当前生效版本 |
+
+回执状态机：`complete`（齐全待发布，提交即发布）/ `comparing`（比对中）/ `published`（已发布）/ `blocked`（需补建）/ `rejected`（非法）。
+
+新增/改动文件：`app/releases.py`（新增，纯规则）、`app/gitops.py`（新增 `ls_tree_entries`/`directory_snapshot`/`directories_identical`）、`app/store.py`（清单持久化 + 回执状态机）、`app/__init__.py`（路由与 JSON 接口）、`app/templates/_manifest.html`（新增）、`app/templates/index.html`、`app/templates/session.html`、`app/static/style.css`。
 
 ## 2. 自动化测试
 
@@ -25,97 +45,82 @@ python -m pytest tests -q
 结果（最后一次完整运行）：
 
 ```
-...................................                                      [100%]
-35 passed in 13.61s
+..................................................................                                                          [100%]
+66 passed in 17.20s
 ```
 
-覆盖：
+覆盖（在原 35 个之上新增 31 个）：
 
-- `tests/test_selection.py`（12）：diff 解析（修改/新增/删除/重命名/复制/空格与中文路径/截断输入）、单镜像、跨目录移动、公共目录、相似前缀不误判、未映射路径。
-- `tests/test_store.py`（10）：真实 git 仓库上的单镜像选择、跨目录移动、公共目录改动、多基准、缺失基准、浅限制到全量并在加深后确认、边界不在基准祖先内的截断、暂停期间推进不影响固定提交、未暂停禁止推进与路径穿越、拉取失败不推进深度、会话隔离。
-- `tests/test_web.py`（7）：首页分支列表、HTTP 全流程（拉取→暂停→推进→继续→清单）、推进只改 live tip、未暂停拒绝推进、非法会话/分支/深度、删除会话、健康检查。
-- `tests/test_pages.py`（3）：全量阶段页面渲染、404、应用重启后会话与结论保留。
+- `tests/test_releases.py`（19，纯逻辑/构造树）：摘要与提交号格式、表单空值保留、树快照在内容变化、模式翻转、文件增删、公共目录变化、gitlink 忽略、前缀边界等情况下的判定；首发拒绝、提交号不符、齐全发布、缺件挂起、重判沿用、源码/公共目录变化阻断、无生效清单拒绝。
+- `tests/test_manifest.py`（12，真实 git + HTTP）：首发须填齐、提交号必须等于固定候选、非法摘要、真实树下沿用成功、公共目录变化阻断且列出需补建镜像并保留生效清单、**模式翻转算改动**、齐全回执穿插先行发布、待决回执按届时生效版本重判（阻断与沿用两个方向）、重启后网页与 JSON 持久化、页面渲染、404。
+- 原 `test_selection.py` / `test_store.py` / `test_web.py` / `test_pages.py`（35）全部保持通过，无回归。
 
 静态检查：
 
 ```bash
-python -m pyflakes app tests wsgi.py   # 无输出
+python -m pyflakes app wsgi.py tests   # 无输出
 ```
 
-## 3. 端到端实测（gunicorn 单 worker / 8 线程，真实 HTTP）
+## 3. 端到端实测（gunicorn 单 worker / 4 线程，真实 HTTP）
 
-启动：
+启动（与容器内同一 gunicorn 命令，仅端口/目录不同）：
 
 ```bash
-DATA_DIR=/tmp/final-data SAMPLE_REPO_PATH=/tmp/final-data/sample-repo \
-FLASK_SECRET_KEY=final FETCH_STEP=2 \
-gunicorn --bind 127.0.0.1:5070 --workers 1 --threads 4 wsgi:app
+DATA_DIR=/tmp/e2e-data SAMPLE_REPO_PATH=/tmp/e2e-data/sample-repo \
+FLASK_SECRET_KEY=e2e FETCH_STEP=5 \
+python -m gunicorn --bind 127.0.0.1:5089 --workers 1 --threads 4 wsgi:app
 ```
 
-七个场景（均为真实 git 拉取与计算）：
+走查脚本 `walkthrough.sh`（curl 全流程）实测输出要点：
 
 ```
-main<-feature/api-tweak(6)         phase=ready   code=confirmed       images=['api']
-main<-feature/web-move(6)          phase=ready   code=confirmed       images=['api', 'web']
-main<-feature/deploy(6)            phase=ready   code=confirmed       images=['api', 'web']
-main<-feature/deep(4)              phase=full    code=shallow-limited images=['api', 'web']
-main<-feature/deep(40)             phase=ready   code=confirmed       images=['web']
-criss-a<-criss-b(8)                phase=full    code=multiple-bases  images=['api', 'web']
-main<-feature/orphan(8)            phase=full    code=no-base         images=['api', 'web']
+2. 首发缺件被拒：首发回执必须填齐全部镜像的 sha256 摘要；active=None
+3. 提交号不符被拒：只接收本会话固定候选提交 ea0b9d8ebd 的回执；收到的是 5ef5510b16
+4. 齐全回执发布：serial 1 commit ea0b9d8ebd digests ['api','web']
+6. 缺件挂起：state=comparing missing=['web']；active 仍为 serial 1
+7. 穿插：另一会话齐全回执先行 → active serial 2 commit bb8c8b41b3
+8. 按届时版本重判：state=blocked compared_against=bb8c8b41b3（=v2）
+   rebuild=[{'changed_dirs':['services/web','deploy'],'name':'web'}]；active 保留 serial 2
+9. blocked 回执再次重判被拒：只有“目录比对中”的回执才能重判（flash 经 302→GET 正常渲染）
+10. 补齐缺件后发布：serial 3 commit 307287f35c，含全套摘要
+11. 会话页正常渲染回执卡片
 ```
 
-说明：
-
-- `web-move`：文件 `services/api/legacy.py` 移至 `services/web/legacy.py`，diff 报 `R100`，两个镜像都入选。
-- `deploy`：`deploy/k8s.yaml` 变化命中公共目录 → 全量。
-- `deep(4)`：深度 4 时找不到基准（共同祖先在第 6 层）→ 受浅历史限制 → 全量；`deep(40)` 能确认基准，仅 `web` 变更。
-- criss-cross 返回 2 个基准 → 全量；orphan 无共同祖先 → 全量。
-
-### 暂停期间推进分支
+另做的**正向沿用**实测（相同候选树，第二笔只交 api、缺 web）：
 
 ```
-pinned candidate before advance: 3efde98c12
-pinned : {'release': '4e0e2ceda4bb...', 'candidate': '3efde98c1253...'}
-live   : {'main': 'f6c78c0ac7ac...',      'feature/web-move': '3a1b988f9652...'}
-advances: 2
-phase ready depth 4 base ee5b93bd12
-changed paths: ['services/web/app.js', 'services/api/legacy.py', 'services/web/legacy.py']
-images: ['api', 'web']
-pause files present: False
+recheck state: published carried: ['web']
+active serial 5 web digest carried: a7613c5298837b0e == a7613c5298837b0e True
 ```
 
-暂停期间分别向发布与候选分支提交（各新增一个文件），继续并拉取后：
+### 重启持久化（同一数据卷起新实例）
 
-- 记录提交（`pinned`）不变，当前 tip（`live`）已变；
-- 合并基准与变更路径只基于记录提交，暂停期间新增的文件未出现在清单中；
-- 页面为两个端各显示一个「已推进」徽标，并给出分支已推进的提示，同时列出记录提交与当前 tip。
+```
+GET /api/manifest  → serial 3 commit 307287f35c digest-api 69ab79a870d98254
+首页              → 版本 #3
+会话页            → 回执历史保留（已发布 / 需补建 徽标均在）
+```
 
-### 重启持久化
-
-对同一 `DATA_DIR` 重新创建应用实例（模拟容器重启），会话阶段与基准不变，页面正常渲染（`tests/test_pages.py::test_session_survives_app_restart` 亦覆盖）。
+落盘文件 `active-manifest.json` 含 `serial / commit / digests / source_session_id / receipt_session_id / published_at / carried_over`，写入用临时文件 + `os.replace` 原子替换。
 
 ## 4. 交付前核对
 
-- [x] 两个镜像各用一个源码目录（`services/api`、`services/web`），公共目录 `shared`、`deploy`。
-- [x] 网页可选发布分支、候选分支、深度上限。
-- [x] 创建即记录两端 SHA；后续只用固定 SHA 限深拉取。
-- [x] 暂停期间可推进样仓分支；继续后仍按原 SHA 计算。
-- [x] 唯一基准按「基准→候选」目录变化选镜像；重命名两边都算。
-- [x] 基准缺失 / 不唯一 / 浅历史无法确认 → 全量建议，并给原因码。
-- [x] 页面列出两端提交、确认的基准、构建清单。
-- [x] Docker Compose 文件已提供并做静态校验；容器构建本身未实测（见第 5 节）。
-- [x] 浅历史与分支推进均已试跑（第 3 节）。
+- [x] 回执只接收本会话固定候选提交号；不符即拒绝（HTTP 与单测均验证）。
+- [x] 首发必须填齐全套 sha256；缺件不产生生效版本。
+- [x] 缺件镜像仅在候选与当前生效版本间，该镜像源码目录与全部公共目录都相同时才沿用摘要。
+- [x] 用样仓 Git 树比较：文件增删、内容（blob hash）、模式（mode）变化都算改动（含专门的模式翻转测试）。
+- [x] 目录比对期间，另一笔齐全回执可先行发布；待决回执重判按**届时生效版本**（实测 `compared_against` 指向新版本）。
+- [x] 重判不通过列出需补建镜像及变化目录，生效中的清单保持不变。
+- [x] 候选提交号与全套摘要一起原子生效；同卷重启后网页与 JSON（`/api/manifest`、`/api/sessions/<id>`）均可读。
+- [x] Docker Compose 可启动：文件经 PyYAML 结构校验，Dockerfile 的 gunicorn 命令与 `wsgi:app` 已本地实测；本环境无容器运行时，未实际 `docker compose up`。
+- [x] `python -m pytest tests -q`：66 passed；`pyflakes` 无输出。
 - [x] 未提交到 git（用户未要求）。
 
 ## 5. 未能实测 / 余项
 
-1. **Docker 构建与 `docker compose up` 未实测**：本环境无 Docker/podman。已完成：
-   - `docker-compose.yml` 用 PyYAML 解析并断言服务、端口、卷、环境变量结构正确；
-   - `Dockerfile` 的最终命令（gunicorn 同参数）已在本地实测通过；
-   - 镜像内步骤仅使用 `python:3.12-slim` + `apt-get install git` + pip 安装，属常规操作。
-   建议在具备 Docker 的机器上执行 `docker compose up --build` 复核。
-2. **多进程部署**：当前持久化与锁是单进程设计，Compose 固定 `--workers 1 --threads 8`。多副本需换共享存储与跨进程锁。
-3. **按 SHA 拉取依赖服务端配置**：样仓已开 `uploadpack.allowAnySHA1InWant`。若真实远端不允许，需要固定到不可变 ref 或改为拉分支后本地校验；若记录提交被强推+GC 清除，需要调整服务端保留策略。
-4. **无鉴权 / 无 CSRF**：定位为内网演示，生产接入前需补认证与 CSRF。
-5. **样仓会自动生成**，如需接入真实仓库，替换 `SAMPLE_REPO_PATH` 指向可由本地访问的仓库（同机裸库或文件 URL），并按需设置 `IMAGES_JSON` / `COMMON_PATHS`。
-6. 本次运行产生的后台验证服务器可能因沙箱限制无法由当前用户终止（`kill` 返回 Permission denied），仅监听本地测试端口，不影响交付文件。
+1. **Docker 构建与 `docker compose up` 未实测**：本环境无 docker/podman。已完成：`docker-compose.yml` 用 PyYAML 解析并断言服务、端口、卷、环境变量结构；Dockerfile 最终命令（gunicorn 同参数）与 `wsgi:app` 导入已本地实测通过。建议在具备 Docker 的机器执行 `docker compose up --build` 复核。
+2. **回执功能无需新增容器配置**：清单写入既有 `DATA_DIR` 命名卷，镜像目录与公共目录仍由 `IMAGES_JSON` / `COMMON_PATHS` 驱动；换镜像配置后规则自动适配。
+3. **单进程写入**：清单锁与会话锁均为进程内锁，Compose 固定 `--workers 1 --threads 8`。多副本需换共享存储与跨进程锁。
+4. **无鉴权 / 无 CSRF**：定位内网演示，生产接入前需补认证与 CSRF token。
+5. **沿用判定依赖 Git 树可读**：生效版本提交与候选提交都必须存在于样仓（样仓关闭 GC 且允许按 SHA 拉取）。若记录提交被强推 + GC 清除，`ls-tree` 会失败并以「目录树比对失败」提示，不会误沿用。
+6. 本次为端到端实测在本机启动了多个 gunicorn 实例（端口 5077/5088/5089/5090）；早期实例受沙箱权限限制无法由当前用户 `kill`（Permission denied），但均只绑定本地回环端口，不影响交付文件与数据卷结论。

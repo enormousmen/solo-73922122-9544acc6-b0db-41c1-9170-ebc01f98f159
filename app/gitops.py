@@ -195,6 +195,95 @@ def merge_bases(cache_repo: Path, release_sha: str, candidate_sha: str) -> list[
 
 
 # ---------------------------------------------------------------------------
+# tree snapshots (used by the pre-release manifest carry-over rule)
+#
+# The rule says: a missing image digest may be reused from the active
+# pre-release version only when, for that image, every source directory and
+# every common directory is identical between the active version's commit and
+# the new candidate commit.  Identity is decided from git tree objects: an
+# added or removed file, a changed blob hash, or a changed mode all count as a
+# change.  ``git ls-tree -r -z`` reports exactly those four fields.
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class TreeEntry:
+    mode: str
+    kind: str  # blob / tree / commit
+    oid: str
+    path: str
+
+
+def ls_tree_entries(repo: Path, commit: str) -> list[TreeEntry]:
+    """List every recursive tree entry reachable from ``commit``.
+
+    Missing commits or an empty tree both surface naturally: the caller gets a
+    GitError for an unknown commit and an empty list for an empty tree.
+    """
+    proc = run_git(
+        ["ls-tree", "-r", "-z", commit],
+        cwd=repo,
+        timeout=60,
+    )
+    if proc.returncode != 0:
+        raise GitError(
+            ["ls-tree", "-r", "-z", commit],
+            proc.returncode,
+            proc.stderr.decode("utf-8", "replace"),
+        )
+    tokens = proc.stdout.split(b"\0")
+    if tokens and tokens[-1] == b"":
+        tokens.pop()
+    entries: list[TreeEntry] = []
+    for token in tokens:
+        if not token:
+            continue
+        meta, _, path_b = token.partition(b"\t")
+        mode_b, kind_b, oid_b = meta.split(b" ", 2)
+        entries.append(
+            TreeEntry(
+                mode=mode_b.decode("ascii"),
+                kind=kind_b.decode("ascii"),
+                oid=oid_b.decode("ascii"),
+                path=path_b.decode("utf-8", "surrogateescape"),
+            )
+        )
+    return entries
+
+
+def directory_snapshot(entries: Sequence[TreeEntry], directory: str) -> dict[str, tuple[str, str]]:
+    """Map ``path -> (mode, oid)`` for every blob under ``directory``.
+
+    Only blobs participate in the identity rule: blob hashes capture content and
+    the mode field captures file mode, so any addition, deletion, content or
+    mode change changes the mapping.  Submodule (gitlink) entries are ignored,
+    matching the sample repository which contains none.
+    """
+    directory = directory.rstrip("/")
+    snapshot: dict[str, tuple[str, str]] = {}
+    for entry in entries:
+        if entry.kind != "blob":
+            continue
+        if entry.path == directory or entry.path.startswith(directory + "/"):
+            snapshot[entry.path] = (entry.mode, entry.oid)
+    return snapshot
+
+
+def directories_identical(
+    entries_a: Sequence[TreeEntry],
+    entries_b: Sequence[TreeEntry],
+    directories: Sequence[str],
+) -> bool:
+    """True when every named directory is blob-for-blob identical in both trees."""
+    for directory in directories:
+        if directory_snapshot(entries_a, directory) != directory_snapshot(
+            entries_b, directory
+        ):
+            return False
+    return True
+
+
+# ---------------------------------------------------------------------------
 # diff parsing
 
 

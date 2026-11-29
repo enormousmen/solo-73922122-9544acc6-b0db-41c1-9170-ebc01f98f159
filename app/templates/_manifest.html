@@ -1,0 +1,91 @@
+{# Pre-release manifest: active version, receipt submission form and history. #}
+<section class="card" id="manifest">
+  <h2>预发镜像清单与构建回执</h2>
+
+  <div class="active-manifest">
+    <h3>当前生效版本
+      {% if active_manifest %}
+        <span class="badge sel-common">版本 #{{ active_manifest.serial }}</span>
+      {% else %}
+        <span class="badge">尚未发布</span>
+      {% endif %}
+    </h3>
+    {% if active_manifest %}
+      <p class="muted">
+        生效于 {{ active_manifest.published_at | dt }} · 来源会话 <code>{{ active_manifest.source_session_id[:8] }}</code>
+        {% if active_manifest.carried_over %} · 沿用摘要：{% for n in active_manifest.carried_over %}<code>{{ n }}</code>{% if not loop.last %}、{% endif %}{% endfor %}{% endif %}
+      </p>
+      <table class="list">
+        <thead><tr><th>候选提交号</th><th>镜像</th><th>sha256 摘要</th></tr></thead>
+        <tbody>
+          {% for name, digest in active_manifest.digests.items() %}
+            <tr>
+              {% if loop.first %}
+                <td rowspan="{{ active_manifest.digests | length }}"><code class="sha">{{ active_manifest.commit }}</code></td>
+              {% endif %}
+              <td><strong>{{ name }}</strong></td>
+              <td><code class="digest">{{ digest }}</code></td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    {% else %}
+      <p class="note">还没有生效中的预发清单。首发回执必须填齐全部镜像的 sha256 摘要。</p>
+    {% endif %}
+  </div>
+
+  <h3>提交构建回执</h3>
+  <p class="muted">
+    只接收本会话固定候选提交 <code>{{ session.pinned.candidate }}</code> 的回执。
+    缺摘要的镜像仅在其源码目录与公共目录相对当前生效版本完全相同时，才可沿用当前摘要。
+  </p>
+  <form method="post" action="{{ url_for('submit_receipt_route', session_id=session.id) }}" class="grid-form receipt-form">
+    <label>构建回执上的提交号
+      <input name="commit" value="{{ session.pinned.candidate }}" required
+             pattern="[0-9a-fA-F]{40}" maxlength="40" spellcheck="false">
+    </label>
+    {% for img in settings.images %}
+      <label>镜像 <strong>{{ img.name }}</strong> 的 sha256 摘要
+        <input name="digest_{{ img.name }}" placeholder="64 位十六进制，可留空待比对沿用"
+               spellcheck="false" autocomplete="off">
+      </label>
+    {% endfor %}
+    <div class="actions"><button type="submit">提交回执</button></div>
+  </form>
+
+  {% if session.receipts %}
+  <h3>本会话回执记录</h3>
+  <table class="list receipts">
+    <thead>
+      <tr><th>时间</th><th>状态</th><th>提交号</th><th>已交摘要</th><th>缺件 / 重判</th><th></th></tr>
+    </thead>
+    <tbody>
+      {% for r in session.receipts | reverse %}
+        {% set idx = loop.length - 1 - loop.index0 %}
+        <tr>
+          <td class="muted">{{ r.at | dt }}</td>
+          <td><span class="badge receipt-{{ r.state }}">{{ receipt_state_labels.get(r.state, r.state) }}</span></td>
+          <td><code class="sha">{{ r.commit[:10] }}</code></td>
+          <td>{% for n in r.provided %}<code>{{ n }}</code>{% if not loop.last %}、{% endif %}{% else %}—{% endfor %}</td>
+          <td class="reason">
+            {% if r.missing %}缺：{% for n in r.missing %}<code>{{ n }}</code>{% if not loop.last %}、{% endif %}{% endfor %}<br>{% endif %}
+            {% if r.rebuild %}
+              <span class="flash-inline error">需补建：
+              {% for item in r.rebuild %}<code>{{ item.name }}</code>{% if not loop.last %}、{% endif %}{% endfor %}
+              </span>
+            {% endif %}
+            <span class="muted">{{ r.detail }}</span>
+          </td>
+          <td>
+            {% if r.state == 'comparing' %}
+              <form method="post" action="{{ url_for('recheck_receipt_route', session_id=session.id, receipt_index=idx) }}">
+                <button type="submit" class="secondary small">按当前生效版本重判</button>
+              </form>
+            {% endif %}
+          </td>
+        </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+</section>

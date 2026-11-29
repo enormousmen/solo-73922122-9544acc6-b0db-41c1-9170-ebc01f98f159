@@ -17,7 +17,14 @@ from flask import (
 from . import gitops
 from .config import MAX_DEPTH_LIMIT, Settings, load_settings
 from .sampledata import ensure_sample_repo
-from .store import PHASE_LABELS, SessionError, SessionNotFound, Store, utcnow
+from .store import (
+    PHASE_LABELS,
+    RECEIPT_STATE_LABELS,
+    SessionError,
+    SessionNotFound,
+    Store,
+    utcnow,
+)
 
 
 def create_app(settings: Settings | None = None) -> Flask:
@@ -55,6 +62,7 @@ def create_app(settings: Settings | None = None) -> Flask:
         return {
             "settings": settings,
             "phase_labels": PHASE_LABELS,
+            "receipt_state_labels": RECEIPT_STATE_LABELS,
             "max_depth_limit": MAX_DEPTH_LIMIT,
         }
 
@@ -74,6 +82,7 @@ def create_app(settings: Settings | None = None) -> Flask:
             sessions=sessions,
             branches=branches,
             branch_error=branch_error,
+            active_manifest=store.load_active_manifest(),
         )
 
     @app.post("/sessions")
@@ -100,7 +109,11 @@ def create_app(settings: Settings | None = None) -> Flask:
     def session_detail(session_id: str):
         get_session_or_404(session_id)
         session = store.view(session_id)
-        return render_template("session.html", session=session)
+        return render_template(
+            "session.html",
+            session=session,
+            active_manifest=store.load_active_manifest(),
+        )
 
     @app.get("/sessions/<session_id>/status")
     def session_status(session_id: str):
@@ -170,6 +183,65 @@ def create_app(settings: Settings | None = None) -> Flask:
         store.delete(session_id)
         flash("已删除会话及其缓存仓库", "success")
         return redirect(url_for("index"))
+
+    # -- pre-release manifest receipts -------------------------------------
+
+    @app.post("/sessions/<session_id>/receipts")
+    def submit_receipt_route(session_id: str):
+        get_session_or_404(session_id)
+        form = {key: request.form.get(key, "") for key in request.form.keys()}
+        try:
+            result = store.submit_receipt(session_id, form)
+        except SessionNotFound:
+            abort(404)
+        except SessionError as exc:
+            flash(str(exc), "error")
+        else:
+            receipt = result["receipt"]
+            if result["manifest"] is not None:
+                flash("发布成功：候选提交与全套摘要已一起生效（版本 #%d）"
+                      % result["manifest"]["serial"], "success")
+            else:
+                flash(receipt["detail"], "success")
+        return redirect(url_for("session_detail", session_id=session_id))
+
+    @app.post("/sessions/<session_id>/receipts/<int:receipt_index>/recheck")
+    def recheck_receipt_route(session_id: str, receipt_index: int):
+        try:
+            result = store.recheck_pending_receipt(session_id, receipt_index)
+        except SessionNotFound:
+            abort(404)
+        except SessionError as exc:
+            flash(str(exc), "error")
+        else:
+            receipt = result["receipt"]
+            if result["manifest"] is not None:
+                flash("重判通过并已发布（版本 #%d）：%s"
+                      % (result["manifest"]["serial"], receipt["detail"]), "success")
+            elif receipt["state"] == "blocked":
+                names = "、".join(item["name"] for item in receipt["rebuild"])
+                flash("重判未通过，需补建镜像：%s；生效中的清单保持不变" % names, "error")
+            else:
+                flash(receipt["detail"], "error")
+        return redirect(url_for("session_detail", session_id=session_id))
+
+    @app.get("/api/manifest")
+    def api_manifest():
+        return store.manifest_view()
+
+    @app.get("/api/sessions/<session_id>")
+    def api_session(session_id: str):
+        get_session_or_404(session_id)
+        session = store.view(session_id)
+        return {
+            "id": session["id"],
+            "release_branch": session["release_branch"],
+            "candidate_branch": session["candidate_branch"],
+            "pinned": session["pinned"],
+            "phase": session["phase"],
+            "receipts": session.get("receipts", []),
+            "active_manifest": store.load_active_manifest(),
+        }
 
     @app.get("/healthz")
     def healthz():
